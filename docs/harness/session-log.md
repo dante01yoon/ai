@@ -315,7 +315,7 @@ CAUTION: The wrapper must give back on read exactly what it got on write: the sa
 
 ## Tune how text streams into the log
 
-A host merges streamed text and tool call arguments for `log.bufferStreamWriteMs` milliseconds (default 100) before it appends them. A message start or end, a tool call start or end, and your own records append at once.
+A host merges streamed text and tool call arguments for `log.bufferStreamWriteMs` milliseconds (default 100) before it appends them. If a previous write is still in progress, the host also merges new deltas until that write finishes. A message start or end, a tool call start or end, and your own records append at once.
 
 ```ts group=harness-session-log
 const smoothHost = createHarnessHost({

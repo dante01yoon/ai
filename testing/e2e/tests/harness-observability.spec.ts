@@ -4,7 +4,7 @@ import type { APIRequestContext } from '@playwright/test'
 import type { AttributeValue } from '@opentelemetry/api'
 import type { OperationReport, SessionEvent } from '@tanstack/ai-harness'
 
-type Scenario = 'wire' | 'gap' | 'tree' | 'lifecycle' | 'tracing'
+type Scenario = 'wire' | 'gap' | 'tree' | 'lifecycle' | 'tracing' | 'slowStream'
 
 /** One frame of an SSE stream, with the `id` of its SSE event. */
 interface Read {
@@ -20,6 +20,7 @@ interface Read {
       name?: string
       value?: unknown
       parentRunId?: string
+      delta?: string
     }
   }
 }
@@ -375,6 +376,34 @@ test.describe('harness observability', () => {
       expect(other).toEqual({ spans: [], reports: [] })
       expect(ownerCalls).toBe(2)
       expect(otherCalls).toBe(0)
+    } finally {
+      await stop(request, runId)
+    }
+  })
+
+  test('batches scheduled text deltas while a slow log append is in flight', async ({
+    request,
+    baseURL,
+  }) => {
+    const { runId, threadId } = await start(request, 'slowStream')
+    try {
+      const { frames } = await readEvents(
+        `${baseURL}${ROUTE}/events?runId=${runId}&threadId=${threadId}&v=2&from=0`,
+        (seen) => seen.some(isFinished),
+      )
+      const wireDeltas = frames.flatMap(({ frame }) =>
+        frame.event?.type === 'TEXT_MESSAGE_CONTENT' &&
+        typeof frame.event.delta === 'string'
+          ? [frame.event.delta]
+          : [],
+      )
+      expect(wireDeltas.join('')).toBe('abcd')
+      expect(wireDeltas).toEqual(['a', 'bcd'])
+
+      const { textAppends } = await report<{
+        textAppends: Array<Array<string>>
+      }>(request, runId)
+      expect(textAppends).toEqual([['a'], ['bcd']])
     } finally {
       await stop(request, runId)
     }

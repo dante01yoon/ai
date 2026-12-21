@@ -725,6 +725,226 @@ describe('events and batches', () => {
     expect(writer.state.seq).toBe(4)
   })
 
+  const deferred = () => {
+    let resolve!: () => void
+    const promise = new Promise<void>((r) => {
+      resolve = r
+    })
+    return { promise, resolve }
+  }
+
+  const labelOf = (record: LogRecord) =>
+    record.type === 'harness.event' &&
+    typeof record.event === 'object' &&
+    record.event !== null &&
+    'delta' in record.event &&
+    typeof record.event.delta === 'string'
+      ? record.event.delta
+      : record.type
+
+  it('coalesces timer- and microtask-driven deltas while a slow append is in flight', async () => {
+    vi.useFakeTimers()
+    try {
+      for (const coalesceMs of [100, 0]) {
+        const inner = memoryLogStore()
+        const gate = deferred()
+        const started = deferred()
+        const batches: Array<Array<string>> = []
+        const store = wrapLogStore(inner, {
+          append: async (batch) => {
+            const first = batches.length === 0
+            batches.push(batch.records.map(labelOf))
+            if (first) {
+              started.resolve()
+              await gate.promise
+            }
+            await inner.append(batch)
+          },
+        })
+        const writer = newWriter(store, { coalesceMs, isBusy: () => true })
+        const tick = () =>
+          coalesceMs > 0
+            ? vi.advanceTimersByTimeAsync(coalesceMs)
+            : Promise.resolve().then(() => undefined)
+
+        writer.publish('op-1', textDelta('m1', 'a'))
+        if (coalesceMs > 0) await vi.advanceTimersByTimeAsync(coalesceMs)
+        // For coalesceMs = 0, the first append starts without advancing timers.
+        await started.promise
+
+        for (const delta of ['b', 'c', 'd']) {
+          writer.publish('op-1', textDelta('m1', delta))
+          await tick()
+        }
+        expect(batches).toEqual([['a']])
+
+        gate.resolve()
+        await writer.flush()
+        expect(batches).toEqual([['a'], ['bcd']])
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('invalidates a queued scheduled flush on explicit append, commit, flush, or ownership loss', async () => {
+    vi.useFakeTimers()
+    try {
+      for (const kind of ['append', 'commit', 'flush'] as const) {
+        const inner = memoryLogStore()
+        const gates = [deferred(), deferred()]
+        const started = [deferred(), deferred()]
+        const batches: Array<{
+          records: Array<string>
+          consumes: ReadonlyArray<string> | undefined
+        }> = []
+        const store = wrapLogStore(inner, {
+          append: async (batch) => {
+            const index = batches.length
+            batches.push({
+              records: batch.records.map(labelOf),
+              consumes: batch.consumes,
+            })
+            if (index < gates.length) {
+              started[index]!.resolve()
+              await gates[index]!.promise
+            }
+            await inner.append(batch)
+          },
+        })
+        const writer = newWriter(store, { coalesceMs: 100, isBusy: () => true })
+        if (kind === 'append') {
+          await writer.offer('offer-1', { type: 'app.offer' })
+        }
+
+        writer.publish('op-1', textDelta('m1', 'a'))
+        await vi.advanceTimersByTimeAsync(100)
+        await started[0]!.promise
+
+        writer.publish('op-1', textDelta('m1', 'b'))
+        await vi.advanceTimersByTimeAsync(100)
+        writer.publish('op-1', textDelta('m1', 'c'))
+
+        let settled = false
+        const explicit = (
+          kind === 'append'
+            ? writer.append([{ type: 'app.marker' }], { consumes: ['offer-1'] })
+            : kind === 'commit'
+              ? writer.commit({ messages: [user('u1', 'hi')] })
+              : writer.flush()
+        ).then(() => {
+          settled = true
+        })
+
+        // Arrives after the explicit call while append #0 is still blocked.
+        writer.publish('op-1', textDelta('m1', 'd'))
+
+        gates[0]!.resolve()
+        await started[1]!.promise
+        await Promise.resolve()
+        expect(settled).toBe(false)
+
+        gates[1]!.resolve()
+        await explicit
+        expect(settled).toBe(true)
+
+        const second =
+          kind === 'append'
+            ? { records: ['bc', 'app.marker'], consumes: ['offer-1'] }
+            : kind === 'commit'
+              ? { records: ['bc', 'harness.transcript'], consumes: undefined }
+              : { records: ['bc'], consumes: undefined }
+        expect(batches).toEqual([
+          { records: ['a'], consumes: undefined },
+          second,
+        ])
+
+        await vi.advanceTimersByTimeAsync(100)
+        await writer.flush()
+        expect(batches).toEqual([
+          { records: ['a'], consumes: undefined },
+          second,
+          { records: ['d'], consumes: undefined },
+        ])
+      }
+
+      // Ownership loss discards pending deltas and invalidates a queued flush.
+      const inner = memoryLogStore()
+      const gate = deferred()
+      const started = deferred()
+      const batches: Array<Array<string>> = []
+      let calls = 0
+      const store = wrapLogStore(inner, {
+        append: async (batch) => {
+          if (calls++ === 0) {
+            started.resolve()
+            await gate.promise
+            throw new OwnershipLostError(batch.logId, batch.epoch)
+          }
+          batches.push(batch.records.map(labelOf))
+          await inner.append(batch)
+        },
+      })
+      const lost = deferred()
+      const log = new SharedLog({
+        store,
+        ownership: hostOwnership(store),
+        harness: HARNESS,
+        logId: LOG,
+        rootThread: THREAD,
+        state: emptySharedLogState(),
+        coalesceMs: 100,
+        eventBytes: EVENT_BYTES,
+      })
+      const writer = log.view(
+        THREAD,
+        hooksOf({ isBusy: () => true, onLost: () => lost.resolve() }),
+      )
+
+      writer.publish('op-1', textDelta('m1', 'a'))
+      await vi.advanceTimersByTimeAsync(100)
+      await started.promise
+
+      writer.publish('op-1', textDelta('m1', 'b'))
+      await vi.advanceTimersByTimeAsync(100)
+
+      gate.resolve()
+      await lost.promise
+
+      writer.unfence()
+      writer.publish('op-1', textDelta('m1', 'd'))
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(batches).toEqual([])
+
+      await vi.advanceTimersByTimeAsync(100)
+      await writer.flush()
+      expect(batches).toEqual([['d']])
+
+      // Microtask callback invalidated before it runs cannot steal a newer batch.
+      const microInner = memoryLogStore()
+      const microBatches: Array<Array<string>> = []
+      const microStore = wrapLogStore(microInner, {
+        append: async (batch) => {
+          microBatches.push(batch.records.map(labelOf))
+          await microInner.append(batch)
+        },
+      })
+      const microWriter = newWriter(microStore, {
+        coalesceMs: 0,
+        isBusy: () => true,
+      })
+      microWriter.publish('op-1', textDelta('m1', 'a'))
+      const appended = microWriter.append([{ type: 'app.marker' }])
+      microWriter.publish('op-1', textDelta('m1', 'b'))
+      await appended
+      await microWriter.flush()
+      expect(microBatches).toEqual([['a', 'app.marker'], ['b']])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('reads events after a cursor from the store, then live', async () => {
     const store = memoryLogStore()
     const first = newWriter(store)

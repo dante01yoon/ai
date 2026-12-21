@@ -22,6 +22,7 @@ import type {
   OperationReport,
   SessionEvent,
 } from '@tanstack/ai-harness'
+import type { LogStore } from '@tanstack/ai-persistence'
 
 /**
  * What a client sees of a run: the session stream on the wire, the gap
@@ -396,12 +397,154 @@ async function tracing(
   }
 }
 
+async function slowStream(threadId: string): Promise<Setup> {
+  const inner = memoryLogStore()
+  const firstAppendStarted = gate()
+  const firstAppendGate = gate()
+  const textAppends: Array<Array<string>> = []
+  const waitWithTimeout = (promise: Promise<void>) =>
+    new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('Timed out waiting for slow-stream gate.')),
+        10_000,
+      )
+      promise.then(
+        () => {
+          clearTimeout(timer)
+          resolve()
+        },
+        (error: unknown) => {
+          clearTimeout(timer)
+          reject(error)
+        },
+      )
+    })
+  const append: LogStore['append'] = async (input) => {
+    const deltas = input.records.flatMap((record) =>
+      record.type === 'harness.event' &&
+      typeof record.event === 'object' &&
+      record.event !== null &&
+      'type' in record.event &&
+      record.event.type === EventType.TEXT_MESSAGE_CONTENT &&
+      'delta' in record.event &&
+      typeof record.event.delta === 'string'
+        ? [record.event.delta]
+        : [],
+    )
+    const isFirstText = deltas.length > 0 && textAppends.length === 0
+    if (deltas.length > 0) textAppends.push(deltas)
+    if (isFirstText) {
+      firstAppendStarted.open()
+      await waitWithTimeout(firstAppendGate.opened)
+    }
+    return inner.append(input)
+  }
+  const log = new Proxy(inner, {
+    get(target, prop, receiver) {
+      if (prop === 'append') return append
+      const value = Reflect.get(target, prop, receiver)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  const encoder = new TextEncoder()
+  const sse = (event: { type: string; [key: string]: unknown }) =>
+    encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+  const scriptedFetch: typeof fetch = async () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        async start(controller) {
+          try {
+            controller.enqueue(
+              sse({
+                type: 'message_start',
+                message: {
+                  id: 'msg_observability_slow',
+                  type: 'message',
+                  role: 'assistant',
+                  content: [],
+                  model: MODEL,
+                  stop_reason: null,
+                  stop_sequence: null,
+                  usage: { input_tokens: 5, output_tokens: 0 },
+                },
+              }),
+            )
+            controller.enqueue(
+              sse({
+                type: 'content_block_start',
+                index: 0,
+                content_block: { type: 'text', text: '' },
+              }),
+            )
+            controller.enqueue(
+              sse({
+                type: 'content_block_delta',
+                index: 0,
+                delta: { type: 'text_delta', text: 'a' },
+              }),
+            )
+            await waitWithTimeout(firstAppendStarted.opened)
+            for (const delta of ['b', 'c', 'd']) {
+              controller.enqueue(
+                sse({
+                  type: 'content_block_delta',
+                  index: 0,
+                  delta: { type: 'text_delta', text: delta },
+                }),
+              )
+              await new Promise((resolve) => setTimeout(resolve, 40))
+            }
+            firstAppendGate.open()
+            await waitUntil(() => textAppends.length >= 2)
+            controller.enqueue(sse({ type: 'content_block_stop', index: 0 }))
+            controller.enqueue(
+              sse({
+                type: 'message_delta',
+                delta: { stop_reason: 'end_turn', stop_sequence: null },
+                usage: { output_tokens: 4 },
+              }),
+            )
+            controller.enqueue(sse({ type: 'message_stop' }))
+            controller.close()
+          } catch (error) {
+            firstAppendGate.open()
+            controller.error(error)
+          }
+        },
+      }),
+      { headers: { 'Content-Type': 'text/event-stream' } },
+    )
+  const adapter = createAnthropicChat(MODEL, DUMMY_KEY, {
+    fetch: scriptedFetch,
+  })
+  const harness = defineHarness({ name: NAME, adapter })
+  const host = createHarnessHost({
+    persistence: { stores: { log } },
+    log: { bufferStreamWriteMs: 20 },
+  })
+  try {
+    const session = await host.open(harness, { threadId })
+    await session.send('[harness-observability] slow-stream')
+  } catch (error) {
+    firstAppendStarted.open()
+    firstAppendGate.open()
+    await host.close().catch(() => {})
+    throw error
+  }
+  return {
+    handler: createHarnessHandler({ host, harness, openAccess: true }),
+    report: async () => ({ textAppends }),
+    hosts: [host],
+  }
+}
+
 const scenarios = {
   wire: (threadId: string) => wire(threadId),
   gap: (threadId: string) => gap(threadId),
   tree: (threadId: string) => tree(threadId),
   lifecycle,
   tracing,
+  slowStream: (threadId: string) => slowStream(threadId),
 }
 
 type Scenario = keyof typeof scenarios

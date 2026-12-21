@@ -1958,7 +1958,7 @@ export class SharedLog<TState = unknown> {
    */
   private readonly resulted = new Set<string>()
   private timer: ReturnType<typeof setTimeout> | undefined
-  private scheduled = false
+  private scheduledFlush: symbol | undefined
   private chain: Promise<void> = Promise.resolve()
   private failure: unknown
   /**
@@ -2472,7 +2472,7 @@ export class SharedLog<TState = unknown> {
   private takePending() {
     if (this.timer !== undefined) clearTimeout(this.timer)
     this.timer = undefined
-    this.scheduled = false
+    this.scheduledFlush = undefined
     this.pendingKey = undefined
     return { batch: this.pending.splice(0), consumes: this.consumes.splice(0) }
   }
@@ -2519,20 +2519,34 @@ export class SharedLog<TState = unknown> {
   }
 
   private schedule() {
-    if (this.scheduled) return
-    this.scheduled = true
+    if (this.scheduledFlush !== undefined) return
+    const token = Symbol()
+    this.scheduledFlush = token
     if (this.coalesceMs <= 0) {
-      queueMicrotask(() => void this.flush().catch(() => {}))
+      queueMicrotask(() => this.flushScheduled(token))
       return
     }
-    this.timer = setTimeout(
-      () => void this.flush().catch(() => {}),
-      this.coalesceMs,
-    )
+    this.timer = setTimeout(() => this.flushScheduled(token), this.coalesceMs)
     // A coalescing timer must not keep a CLI or a test process alive.
     if (typeof this.timer === 'object' && 'unref' in this.timer) {
       this.timer.unref()
     }
+  }
+
+  /**
+   * Queue a scheduled stream flush that takes `pending` only when the write
+   * chain reaches it, so deltas arriving during a slow append keep coalescing.
+   * An explicit flush/append/commit or discard clears `scheduledFlush` and
+   * turns a stale callback into a no-op.
+   */
+  private flushScheduled(token: symbol) {
+    if (this.scheduledFlush !== token) return
+    this.timer = undefined
+    void this.enqueue(() => {
+      if (this.scheduledFlush !== token) return Promise.resolve()
+      const { batch, consumes } = this.takePending()
+      return this.write(batch, consumes)
+    }).catch(() => {})
   }
 
   private enqueue<T>(task: () => Promise<T>) {
